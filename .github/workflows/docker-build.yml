@@ -86,6 +86,7 @@ jobs:
           SHAZAM_DISCORD_CHANNEL_ID: ${{ secrets.SHAZAM_DISCORD_CHANNEL_ID }}
           SHAZAM_IRC_CHANNEL: ${{ secrets.SHAZAM_IRC_CHANNEL }}
           SHAZAM_EMOJI: ${{ secrets.SHAZAM_EMOJI }}
+          DNBRADIO_WEBHOOK_SECRET: ${{ secrets.DNBRADIO_WEBHOOK_SECRET }}
 
       - name: Copy compose.yaml and .env to server
         uses: appleboy/scp-action@v0.1.4

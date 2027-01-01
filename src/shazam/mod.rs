@@ -46,24 +46,25 @@ pub(crate) async fn start(context: Context) {
             }
         };
 
-        let track = format!("{} - {}", track.subtitle, track.title);
+        let track_name = format!("{} - {}", track.subtitle, track.title);
         let last_sent_track = get_last_sent_track(&context);
         if let Some((_, last_sent_track)) = last_sent_track {
-            if track == last_sent_track {
+            if track_name == last_sent_track {
                 continue;
             }
         }
 
         if let Some(last_track) = last_track {
-            if track == last_track {
+            if track_name == last_track {
                 set_last_sent_track(
                     &context,
-                    Some((chrono::Utc::now().naive_utc(), track.clone())),
+                    Some((chrono::Utc::now().naive_utc(), track_name.clone())),
                 );
                 context.send_shazam(last_track.as_str(), true).await;
+                context.post_shazam_webhook(track);
             }
         }
-        last_track = Some(track.clone());
+        last_track = Some(track_name);
     }
 }
 
