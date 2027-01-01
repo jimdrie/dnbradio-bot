@@ -5,14 +5,17 @@ mod discord;
 mod irc;
 mod shazam;
 
+use crate::api::ShazamWebhookConfig;
 use crate::context::{Context, NpState};
 use crate::discord::CommandContext;
 use crate::irc::IrcClientExt;
 use discord::get_serenity_client;
 use dotenvy::dotenv;
+use log::info;
 use serenity::all::ChannelId;
 use std::env;
 use std::sync::{atomic::AtomicBool, Arc, Mutex, RwLock};
+use std::time::Duration;
 
 #[tokio::main]
 async fn main() {
@@ -44,6 +47,15 @@ async fn main() {
     let shazam_irc_channel =
         env::var("SHAZAM_IRC_CHANNEL").expect("SHAZAM_IRC_CHANNEL must be set");
     let shazam_emoji = env::var("SHAZAM_EMOJI").ok().filter(|s| !s.is_empty());
+    let shazam_webhook = ShazamWebhookConfig::from_env();
+    match &shazam_webhook {
+        Some(cfg) => info!("Live Shazam webhook enabled -> {}", cfg.url),
+        None => info!("DNBRADIO_WEBHOOK_SECRET not set; live Shazam webhook disabled"),
+    }
+    let webhook_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("Failed to build webhook HTTP client");
 
     let context = Context {
         discord_http,
@@ -58,6 +70,9 @@ async fn main() {
         shazam_irc_channel,
         shazam_emoji,
         shazam_active: Arc::new(AtomicBool::new(false)),
+        live_show: Arc::new(RwLock::new(None)),
+        shazam_webhook,
+        webhook_client,
         np_state: Arc::new(Mutex::new(NpState {
             message_id: None,
             lines: std::collections::VecDeque::new(),

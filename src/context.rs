@@ -1,8 +1,10 @@
+use crate::api::{self, LiveShowSnapshot, ShazamWebhookConfig};
+use crate::shazam::ShazamTrack;
 use anyhow::Result;
 use chrono::NaiveDateTime;
 use irc::client::Sender;
 use irc::proto::Command;
-use log::error;
+use log::{debug, error, warn};
 use regex::Regex;
 use serenity::all::{Cache, ChannelId, EditMessage, ExecuteWebhook, Http, MessageId, Webhook};
 use std::collections::VecDeque;
@@ -25,6 +27,9 @@ pub struct Context {
     pub(crate) shazam_irc_channel: String,
     pub(crate) shazam_emoji: Option<String>,
     pub(crate) shazam_active: Arc<AtomicBool>,
+    pub(crate) live_show: Arc<RwLock<Option<LiveShowSnapshot>>>,
+    pub(crate) shazam_webhook: Option<ShazamWebhookConfig>,
+    pub(crate) webhook_client: reqwest::Client,
     pub(crate) np_state: Arc<Mutex<NpState>>,
     pub(crate) np_someone_talked: Arc<AtomicBool>,
 }
@@ -280,5 +285,38 @@ impl Context {
             .say(&self.discord_http, discord_message);
         let irc_future = self.send_to_irc_channel(message, &self.shazam_irc_channel, None);
         _ = tokio::join!(irc_future, discord_future);
+    }
+
+    pub(crate) fn set_live_show(&self, snapshot: LiveShowSnapshot) {
+        if let Ok(mut guard) = self.live_show.write() {
+            *guard = Some(snapshot);
+        }
+    }
+
+    pub(crate) fn get_live_show(&self) -> Option<LiveShowSnapshot> {
+        self.live_show.read().ok().and_then(|guard| guard.clone())
+    }
+
+    pub(crate) fn post_shazam_webhook(&self, track: ShazamTrack) {
+        let Some(config) = self.shazam_webhook.clone() else {
+            return;
+        };
+
+        let Some(show) = self.get_live_show() else {
+            debug!("Skipping Shazam webhook: no live show snapshot available yet");
+            return;
+        };
+
+        if !show.is_live {
+            debug!("Skipping Shazam webhook: stream is not currently live");
+            return;
+        }
+
+        let client = self.webhook_client.clone();
+        tokio::spawn(async move {
+            if let Err(err) = api::post_shazam_webhook(&client, &config, &track, show).await {
+                warn!("Failed to post Shazam track to dnbradio webhook: {err}");
+            }
+        });
     }
 }

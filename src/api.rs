@@ -1,12 +1,16 @@
 use crate::context::Context;
-use anyhow::Result;
-use chrono::{DateTime, Utc};
+use crate::shazam::ShazamTrack;
+use anyhow::{anyhow, Result};
+use chrono::{DateTime, SecondsFormat, Utc};
 use dyn_fmt::AsStrFormatExt;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::time::sleep;
+
+pub(crate) const SHAZAM_WEBHOOK_HEADER: &str = "X-Dnbradio-Webhook-Secret";
+pub(crate) const SHAZAM_WEBHOOK_EVENT: &str = "shazam.track_recognized";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Song {
@@ -28,10 +32,87 @@ pub(crate) struct Listeners {
     pub(crate) current: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Station {
+    #[serde(default)]
+    pub(crate) id: Option<u64>,
+    #[serde(default)]
+    pub(crate) shortcode: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Live {
     pub(crate) is_live: bool,
     pub(crate) streamer_name: String,
+    #[serde(default)]
+    pub(crate) broadcast_start: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct LiveShowSnapshot {
+    pub(crate) station_shortcode: String,
+    pub(crate) is_live: bool,
+    pub(crate) streamer: String,
+    pub(crate) broadcast_start: Option<u64>,
+    pub(crate) sh_id: u64,
+    pub(crate) show_artist: String,
+    pub(crate) show_title: String,
+    pub(crate) played_at: u64,
+    pub(crate) listener_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShazamWebhookConfig {
+    pub(crate) url: String,
+    pub(crate) secret: String,
+}
+
+impl ShazamWebhookConfig {
+    pub(crate) fn from_env() -> Option<Self> {
+        let secret = env::var("DNBRADIO_WEBHOOK_SECRET").ok();
+        let explicit_url = env::var("DNBRADIO_WEBHOOK_URL").ok();
+        let api_url = env::var("DNBRADIO_API_URL").ok();
+        Self::from_values(secret.as_deref(), explicit_url.as_deref(), api_url.as_deref())
+    }
+
+    pub(crate) fn from_values(
+        secret: Option<&str>,
+        explicit_url: Option<&str>,
+        api_url: Option<&str>,
+    ) -> Option<Self> {
+        let secret = secret.map(str::trim).filter(|s| !s.is_empty())?.to_string();
+        let url = build_webhook_url(explicit_url, api_url)?;
+        Some(Self { url, secret })
+    }
+}
+
+pub(crate) fn build_webhook_url(explicit_url: Option<&str>, api_url: Option<&str>) -> Option<String> {
+    if let Some(url) = explicit_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(url.to_string());
+    }
+    let base = api_url.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(format!("{}/webhooks/dnbradio_bot", base.trim_end_matches('/')))
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ShazamWebhookPayload<'a> {
+    pub(crate) event: &'static str,
+    pub(crate) detected_at: String,
+    pub(crate) detected_at_unix: i64,
+    pub(crate) track: &'a ShazamTrack,
+    pub(crate) show: LiveShowSnapshot,
+}
+
+impl<'a> ShazamWebhookPayload<'a> {
+    pub(crate) fn new(track: &'a ShazamTrack, show: LiveShowSnapshot, now: DateTime<Utc>) -> Self {
+        Self {
+            event: SHAZAM_WEBHOOK_EVENT,
+            detected_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+            detected_at_unix: now.timestamp(),
+            track,
+            show,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -49,6 +130,8 @@ pub(crate) struct NowPlaying {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct NowPlayingResponse {
+    #[serde(default)]
+    pub(crate) station: Option<Station>,
     pub(crate) now_playing: NowPlaying,
     pub(crate) listeners: Listeners,
     pub(crate) live: Live,
@@ -143,6 +226,33 @@ where
     let response_text = client.post(&url).json(&body).send().await?.text().await?;
     log::debug!("API response: {}", response_text);
     Ok(serde_json::from_str(&response_text)?)
+}
+
+pub(crate) async fn post_shazam_webhook(
+    client: &reqwest::Client,
+    config: &ShazamWebhookConfig,
+    track: &ShazamTrack,
+    show: LiveShowSnapshot,
+) -> Result<()> {
+    let payload = ShazamWebhookPayload::new(track, show, Utc::now());
+    let response = client
+        .post(&config.url)
+        .header(SHAZAM_WEBHOOK_HEADER, &config.secret)
+        .json(&payload)
+        .send()
+        .await?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(anyhow!(
+            "Shazam webhook returned HTTP {}: {}",
+            status.as_u16(),
+            body.chars().take(200).collect::<String>()
+        ));
+    }
+
+    Ok(())
 }
 
 pub(crate) async fn get_azuracast_api_response<T>(path: &str) -> Result<T>
@@ -300,8 +410,12 @@ pub(crate) async fn now_playing_loop(context: Context) {
         match get_now_playing().await {
             Ok(now_playing_response) => {
                 let NowPlayingResponse {
+                    station,
                     now_playing:
                         NowPlaying {
+                            sh_id,
+                            played_at,
+                            streamer: np_streamer,
                             song: Song { artist, title, .. },
                             duration,
                             ..
@@ -314,6 +428,26 @@ pub(crate) async fn now_playing_loop(context: Context) {
                 } = now_playing_response;
 
                 let is_live = live.is_live;
+                let station_shortcode = station
+                    .map(|s| s.shortcode)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "dnbradio".to_string());
+                let streamer = if !live.streamer_name.trim().is_empty() {
+                    live.streamer_name.clone()
+                } else {
+                    np_streamer
+                };
+                context.set_live_show(LiveShowSnapshot {
+                    station_shortcode,
+                    is_live,
+                    streamer,
+                    broadcast_start: live.broadcast_start,
+                    sh_id,
+                    show_artist: artist.clone(),
+                    show_title: title.clone(),
+                    played_at,
+                    listener_count: listeners,
+                });
                 context
                     .shazam_active
                     .store(is_live || duration > 1200, Ordering::Relaxed);
@@ -383,5 +517,236 @@ pub(crate) async fn now_playing_loop(context: Context) {
                 log::error!("Error getting now playing: {e}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shazam::{ShazamMetadataSection, ShazamSection};
+
+    #[test]
+    fn build_webhook_url_handles_api_trailing_slashes_and_override() {
+        assert_eq!(
+            build_webhook_url(None, Some("https://dnbradio.com/api/")).as_deref(),
+            Some("https://dnbradio.com/api/webhooks/dnbradio_bot")
+        );
+        assert_eq!(
+            build_webhook_url(None, Some("https://dnbradio.com/api")).as_deref(),
+            Some("https://dnbradio.com/api/webhooks/dnbradio_bot")
+        );
+        assert_eq!(
+            build_webhook_url(
+                Some("https://staging.dnbradio.com/api/webhooks/dnbradio_bot"),
+                Some("https://dnbradio.com/api/")
+            )
+            .as_deref(),
+            Some("https://staging.dnbradio.com/api/webhooks/dnbradio_bot")
+        );
+        assert_eq!(build_webhook_url(Some("  "), Some("")), None);
+    }
+
+    #[test]
+    fn webhook_config_is_disabled_when_secret_is_unset_or_empty() {
+        assert!(ShazamWebhookConfig::from_values(None, None, Some("https://dnbradio.com/api/")).is_none());
+        assert!(
+            ShazamWebhookConfig::from_values(Some("   "), None, Some("https://dnbradio.com/api/"))
+                .is_none()
+        );
+        let cfg = ShazamWebhookConfig::from_values(
+            Some("test-secret"),
+            None,
+            Some("https://dnbradio.com/api/"),
+        )
+        .expect("config should be enabled when secret and api url are set");
+        assert_eq!(cfg.url, "https://dnbradio.com/api/webhooks/dnbradio_bot");
+        assert_eq!(cfg.secret, "test-secret");
+    }
+
+    #[test]
+    fn now_playing_response_deserializes_with_and_without_optional_station_and_broadcast_start() {
+        let minimal = r#"{
+            "now_playing": {
+                "sh_id": 1223164,
+                "played_at": 1798830172,
+                "duration": 0,
+                "playlist": "",
+                "streamer": "Teknical and Shape",
+                "is_request": false,
+                "song": {
+                    "id": "abc",
+                    "text": "DJ - Show",
+                    "artist": "DJ",
+                    "title": "Show",
+                    "album": "",
+                    "genre": "",
+                    "isrc": "",
+                    "lyrics": "",
+                    "art": ""
+                },
+                "elapsed": 120,
+                "remaining": 0
+            },
+            "listeners": { "total": 40, "unique": 31, "current": 40 },
+            "live": { "is_live": true, "streamer_name": "Teknical and Shape" }
+        }"#;
+        let parsed: NowPlayingResponse = serde_json::from_str(minimal).unwrap();
+        assert!(parsed.station.is_none());
+        assert!(parsed.live.broadcast_start.is_none());
+
+        let rich = r#"{
+            "station": { "id": 1, "shortcode": "dnbradio" },
+            "now_playing": {
+                "sh_id": 1223164,
+                "played_at": 1798830172,
+                "duration": 0,
+                "playlist": "",
+                "streamer": "Teknical and Shape",
+                "is_request": false,
+                "song": {
+                    "id": "abc",
+                    "text": "DJ - Show",
+                    "artist": "DJ",
+                    "title": "Show",
+                    "album": "",
+                    "genre": "",
+                    "isrc": "",
+                    "lyrics": "",
+                    "art": ""
+                },
+                "elapsed": 120,
+                "remaining": 0
+            },
+            "listeners": { "total": 40, "unique": 31, "current": 40 },
+            "live": { "is_live": true, "streamer_name": "Teknical and Shape", "broadcast_start": 1798830140 }
+        }"#;
+        let parsed_rich: NowPlayingResponse = serde_json::from_str(rich).unwrap();
+        assert_eq!(parsed_rich.station.unwrap().shortcode, "dnbradio");
+        assert_eq!(parsed_rich.live.broadcast_start, Some(1798830140));
+    }
+
+    #[test]
+    fn shazam_webhook_payload_serializes_expected_structure() {
+        let track = ShazamTrack {
+            albumadamid: None,
+            artists: None,
+            genres: None,
+            images: None,
+            isrc: None,
+            key: "54321".to_string(),
+            sections: vec![ShazamSection::MetaSection {
+                metadata: vec![ShazamMetadataSection {
+                    title: "Label".to_string(),
+                    text: "Signature Recordings".to_string(),
+                }],
+            }],
+            title: "Even If".to_string(),
+            subtitle: "Calibre".to_string(),
+            url: "https://www.shazam.com/track/54321/even-if".to_string(),
+        };
+        let show = LiveShowSnapshot {
+            station_shortcode: "dnbradio".to_string(),
+            is_live: true,
+            streamer: "Teknical and Shape".to_string(),
+            broadcast_start: Some(1798830140),
+            sh_id: 1223164,
+            show_artist: "Teknical and Shape".to_string(),
+            show_title: "The Shape Of Things To Come".to_string(),
+            played_at: 1798830172,
+            listener_count: 42,
+        };
+        let now = DateTime::from_timestamp(1798831000, 0).unwrap();
+        let payload = ShazamWebhookPayload::new(&track, show, now);
+        let json = serde_json::to_value(&payload).unwrap();
+
+        assert_eq!(json["event"], "shazam.track_recognized");
+        assert_eq!(json["detected_at"], "2027-01-01T19:16:40Z");
+        assert_eq!(json["detected_at_unix"], 1798831000);
+        assert_eq!(json["track"]["subtitle"], "Calibre");
+        assert_eq!(json["track"]["title"], "Even If");
+        assert_eq!(json["track"]["isrc"], serde_json::Value::Null);
+        assert_eq!(json["show"]["station_shortcode"], "dnbradio");
+        assert_eq!(json["show"]["is_live"], true);
+        assert_eq!(json["show"]["broadcast_start"], 1798830140);
+        assert_eq!(json["show"]["sh_id"], 1223164);
+    }
+
+    #[tokio::test]
+    async fn post_shazam_webhook_sends_secret_header_and_handles_http_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let response = "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"stored\":true}";
+            socket.write_all(response.as_bytes()).await.unwrap();
+            request
+        });
+
+        let client = reqwest::Client::new();
+        let config = ShazamWebhookConfig {
+            url: format!("http://{addr}/api/webhooks/dnbradio_bot"),
+            secret: "super-secret-value".to_string(),
+        };
+        let track = ShazamTrack {
+            albumadamid: None,
+            artists: None,
+            genres: None,
+            images: None,
+            isrc: None,
+            key: "999".to_string(),
+            sections: vec![],
+            title: "Even If".to_string(),
+            subtitle: "Calibre".to_string(),
+            url: "https://www.shazam.com/track/999/even-if".to_string(),
+        };
+        let show = LiveShowSnapshot {
+            station_shortcode: "dnbradio".to_string(),
+            is_live: true,
+            streamer: "DJ Test".to_string(),
+            broadcast_start: Some(1798830140),
+            sh_id: 1223164,
+            show_artist: "DJ Test".to_string(),
+            show_title: "Live Session".to_string(),
+            played_at: 1798830172,
+            listener_count: 15,
+        };
+
+        post_shazam_webhook(&client, &config, &track, show.clone())
+            .await
+            .expect("webhook POST should succeed on 201");
+
+        let raw_request = server.await.unwrap();
+        assert!(raw_request.to_lowercase().contains("x-dnbradio-webhook-secret: super-secret-value"));
+        assert!(raw_request.contains("\"event\":\"shazam.track_recognized\""));
+        assert!(raw_request.contains("\"subtitle\":\"Calibre\""));
+
+        // Verify non-2xx returns Err cleanly without exposing the secret.
+        let err_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = err_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = err_listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let response = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nUnauthorized";
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let err_config = ShazamWebhookConfig {
+            url: format!("http://{err_addr}/api/webhooks/dnbradio_bot"),
+            secret: "super-secret-value".to_string(),
+        };
+        let err = post_shazam_webhook(&client, &err_config, &track, show)
+            .await
+            .expect_err("401 should return an error");
+        let err_msg = err.to_string();
+        assert!(err_msg.contains("401"));
+        assert!(!err_msg.contains("super-secret-value"));
     }
 }
